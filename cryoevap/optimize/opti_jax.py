@@ -5,6 +5,7 @@ Optimizes aspect ratio and parameters to minimize Boil-Off Rate (BOR).
 
 import os
 import subprocess
+import sys
 import matplotlib.pyplot as plt
 import jax
 import jax.numpy as jnp
@@ -25,7 +26,7 @@ try:
 except Exception:
     fitting_script = os.path.join(coeffs_dir, 'Coolprop_fitting.py')
     if os.path.exists(fitting_script):
-        subprocess.run(['python', fitting_script], check=True)
+        subprocess.run([sys.executable, fitting_script], check=True)
         cp_V_df  = pd.read_csv(os.path.join(coeffs_dir, 'coeffs_cpV.csv'), index_col=0)
         k_V_df   = pd.read_csv(os.path.join(coeffs_dir, 'coeffs_kV.csv'), index_col=0)
         rho_V_df = pd.read_csv(os.path.join(coeffs_dir, 'coeffs_rhoV.csv'), index_col=0)
@@ -52,12 +53,14 @@ class Opti_jax:
     def make_params(tank):
         cryo = tank.cryogen
         name = cryo.name.lower()
-        if cp_V_df is not None and name not in cp_V_df.columns:
-            name = 'hydrogen'
+        # Same validation as the parameter fitter: missing or invalid
+        # coefficients raise instead of silently using another fluid
+        from .param_fit_jax import ParameterFittingJAX
+        ParameterFittingJAX.check_property_coefficients(cryo)
 
-        cp_poly = jnp.array(cp_V_df[name].values, dtype=jnp.float64) if cp_V_df is not None else jnp.zeros(7)
-        k_poly = jnp.array(k_V_df[name].values, dtype=jnp.float64) if k_V_df is not None else jnp.zeros(5)
-        rho_poly = jnp.array(rho_V_df[name].values, dtype=jnp.float64) if rho_V_df is not None else jnp.zeros(7)
+        cp_poly = jnp.array(cp_V_df[name].values, dtype=jnp.float64)
+        k_poly = jnp.array(k_V_df[name].values, dtype=jnp.float64)
+        rho_poly = jnp.array(rho_V_df[name].values, dtype=jnp.float64)
 
         return {
             "V": tank.V,
@@ -94,7 +97,8 @@ class Opti_jax:
     @staticmethod
     @jax.jit
     def rho_V_fun(T, p):
-        return jnp.polyval(p["rho_V_poly"], T)
+        # rho_V is fitted as a polynomial in 1/T (see Coeffs/Coolprop_fitting.py)
+        return jnp.polyval(p["rho_V_poly"], 1.0 / T)
 
     @staticmethod
     def q_b_fun(p):

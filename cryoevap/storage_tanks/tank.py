@@ -140,6 +140,32 @@ class Tank:
         return V_calculated - V
         # Fin de los cambios 
        
+    def _horizontal_section(self, z):
+        """Geometry of a horizontal tank at height z above the inner bottom.
+
+        Returns the horizontal cross-section A(z), its derivative dA/dz and
+        the wall perimeter P(z) = dA_wall/dz, for flat or hemispherical heads.
+        With half-chord c = sqrt(2Rz - z^2):
+            A    = 2 L c            (+ pi c^2           hemispherical heads)
+            dA/dz = 2 L (R - z)/c    (+ 2 pi (R - z)     hemispherical heads)
+            P    = 2 L R / c        (+ 4 c flat heads | + 2 pi R hemispherical)
+        """
+        R = self.d_i / 2.0
+        c2 = np.maximum(2.0 * R * z - z**2, 1e-12)
+        c = np.sqrt(c2)
+        A = 2.0 * self.L * c
+        dA_dz = 2.0 * self.L * (R - z) / c
+        P = 2.0 * self.L * R / c
+        if self.head_type == "flat":
+            P = P + 4.0 * c
+        elif self.head_type == "hemispherical":
+            A = A + np.pi * c2
+            dA_dz = dA_dz + 2.0 * np.pi * (R - z)
+            P = P + 2.0 * np.pi * R
+        else:
+            raise ValueError("For a horizontal tank, head_type must be 'flat' or 'hemispherical'.")
+        return A, dA_dz, P
+
     def _z_L(self):
         return root_scalar(self.calculate_z_height, args=(self.LF*self.V), method='brentq', bracket=[1e-6, self.d_i]).root
 
@@ -393,21 +419,22 @@ class Tank:
         
 
         elif self.Geo_v == "horizontal":
-            z = self.z_grid[1:-1]*L_dry + self.z  
-            dA_dz = -(4*np.sqrt(self.l*z-z**2)+ self.l*self.L/(np.sqrt(self.l*z-z**2))) # variación del área al aumentar la altura
-            dV_dz = -2*self.L*np.sqrt(self.l*z-z**2)
-            S_wall = self.U_V * (self.T_air - T[1:-1]) * (1-self.eta_w) * (dA_dz/dV_dz) #A_V/V_V
-            v_z = self.v_z * (np.sqrt(np.maximum(self.d_i * self.z - self.z**2, 0.0)) /np.sqrt(np.maximum(self.d_i * z  - z**2, 1e-7))) #REVISAR ECUACION CON PROFESOR no. maximum evits que se vaya a inf. 
-            
-            A_cs = 2.0 * self.L * np.sqrt(np.maximum(self.l * z - z**2, 1e-12))
-            dAcs_dz = self.L * (self.l - 2.0*z) / np.sqrt(np.maximum(self.l * z - z**2, 1e-12))
-            # Término geométrico
+            z = self.z_grid[1:-1]*L_dry + self.z
+            # Head-aware vapour cross-section A(z), its derivative and the
+            # wall perimeter P(z) = dA_wall/dz (see _horizontal_section)
+            A_cs, dAcs_dz, P_wall = self._horizontal_section(z)
+            A_int, _, _ = self._horizontal_section(self.z)
+            # Wall heating per unit vapour volume: perimeter / cross-section
+            S_wall = self.U_V * (self.T_air - T[1:-1]) * (1-self.eta_w) * (P_wall / A_cs)
+            # Mass conservation of the rising vapour: v(z) A(z) = v(z_L) A(z_L)
+            v_z = self.v_z * (A_int / A_cs)
+            # Geometric term from the variable cross-section
             geom_term = alpha * (dAcs_dz / A_cs) * dT_dz
             # Update dT
+            dT[1:-1] = alpha*d2T_dz2 + geom_term - (v_z-v_int) * dT_dz + (alpha/self.cryogen.k_V_avg) * S_wall
 
-            dT[1:-1] = alpha*d2T_dz2 + geom_term - (v_z-v_int) * dT_dz + (alpha/self.cryogen.k_V_avg) * S_wall # REVISAR ECUACIÓN
-            
-            
+            dA_dz = -P_wall
+            dV_dz = -A_cs
             self.dA_dz = dA_dz
             self.dV_dz = dV_dz
             self.z_local = z  # para graficar luego en función de z
