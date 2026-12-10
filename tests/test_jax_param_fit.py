@@ -9,6 +9,11 @@ import sys
 import time
 import numpy as np
 import pandas as pd
+import pytest
+
+# Skip this module when the optional JAX tools are not installed
+pytest.importorskip("jax")
+pytest.importorskip("diffrax")
 
 # Add parent directory to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -148,7 +153,7 @@ def test_wang_merida_vertical_fitting():
     t0 = time.time()
     opt_res = fitter.fit_least_squares(
         theta0,
-        bounds=([0.0005, 0.30], [0.006, 0.99]),
+        bounds=([0.0005, 0.0], [0.006, 1.0]),
         verbose=1,
         max_nfev=20
     )
@@ -192,7 +197,7 @@ def test_wang_merida_horizontal_fitting():
     t0 = time.time()
     opt_res = fitter.fit_least_squares(
         theta0,
-        bounds=([0.0005, 0.30], [0.006, 0.99]),
+        bounds=([0.0005, 0.0], [0.006, 1.0]),
         verbose=1,
         max_nfev=20
     )

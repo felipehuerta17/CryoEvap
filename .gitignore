@@ -94,4 +94,6 @@ ENV/
 
 # Output data files
 *.csv
+# Vapour-property coefficients ship with the package
+!cryoevap/cryogens/Coeffs/*.csv
 *.png
