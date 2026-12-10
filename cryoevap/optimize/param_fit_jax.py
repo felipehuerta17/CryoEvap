@@ -5,6 +5,7 @@ Supports cylindrical (vertical) and horizontal tanks (flat and hemispherical hea
 
 import os
 import subprocess
+import sys
 import time
 from copy import deepcopy
 
@@ -32,7 +33,7 @@ try:
 except Exception:
     fitting_script = os.path.join(coeffs_dir, 'Coolprop_fitting.py')
     if os.path.exists(fitting_script):
-        subprocess.run(['python', fitting_script], check=True)
+        subprocess.run([sys.executable, fitting_script], check=True)
         cp_V_df  = pd.read_csv(os.path.join(coeffs_dir, 'coeffs_cpV.csv'), index_col=0)
         k_V_df   = pd.read_csv(os.path.join(coeffs_dir, 'coeffs_kV.csv'), index_col=0)
         rho_V_df = pd.read_csv(os.path.join(coeffs_dir, 'coeffs_rhoV.csv'), index_col=0)
@@ -84,12 +85,46 @@ class ParameterFittingJAX:
         return float(h), float(A_T)
 
     @staticmethod
+    def check_property_coefficients(cryo, tol=0.05, T_check=300.0):
+        """Refuse vapour-property polynomials that cannot be trusted.
+
+        The coefficients in cryogens/Coeffs are fitted at one pressure
+        (about 1 atm), with rho_V as a polynomial in 1/T. Before using them,
+        compare the fitted density with two independent values: CoolProp's
+        saturated vapour density at T_sat, and the ideal-gas density at
+        T_check (300 K, where the vapour is ideal within about 1%). A failure
+        means the fit is bad for this fluid, or the tank pressure differs from
+        the fitting pressure; regenerate with cryogens/Coeffs/Coolprop_fitting.py.
+        """
+        name = cryo.name.lower()
+        if cp_V_df is None:
+            raise FileNotFoundError(
+                "Vapour-property coefficients not found in cryoevap/cryogens/Coeffs. "
+                "Run cryoevap/cryogens/Coeffs/Coolprop_fitting.py to create them.")
+        if name not in cp_V_df.columns:
+            raise ValueError(
+                f"No vapour-property coefficients for '{name}'. Available: "
+                f"{list(cp_V_df.columns)}. Add it in Coolprop_fitting.py and rerun it.")
+        rho_poly = rho_V_df[name].values
+        checks = [(float(cryo.T_sat), float(cryo.rho_V_sat))]
+        if T_check > float(cryo.T_sat):
+            R_gas = 8.314462618
+            checks.append((T_check, float(cryo.P) * float(cryo.MW) / (R_gas * T_check)))
+        for T, rho_ref in checks:
+            rho_fit = float(np.polyval(rho_poly, 1.0 / T))
+            if not np.isfinite(rho_fit) or abs(rho_fit - rho_ref) > tol * rho_ref:
+                raise ValueError(
+                    f"Fitted vapour density for '{name}' is {rho_fit:.4g} kg/m3 at {T:.1f} K, "
+                    f"expected {rho_ref:.4g} kg/m3 at P = {float(cryo.P):.0f} Pa. The coefficients "
+                    "are invalid for this fluid or pressure; regenerate them with "
+                    "cryogens/Coeffs/Coolprop_fitting.py at the tank pressure.")
+
+    @staticmethod
     def make_params(tank):
         """Extract simulation parameters from a Tank object into a JAX-ready dictionary."""
         cryo = tank.cryogen
         name = cryo.name.lower()
-        if cp_V_df is not None and name not in cp_V_df.columns:
-            name = 'hydrogen'
+        ParameterFittingJAX.check_property_coefficients(cryo)
 
         d_i = float(tank.d_i)
         d_o = float(tank.d_o)
@@ -111,9 +146,9 @@ class ParameterFittingJAX:
         n_nodes = len(tank.z_grid)
         z_grid = jnp.linspace(0.0, 1.0, n_nodes, dtype=jnp.float64)
 
-        cp_poly = jnp.array(cp_V_df[name].values, dtype=jnp.float64) if cp_V_df is not None else jnp.zeros(7)
-        k_poly = jnp.array(k_V_df[name].values, dtype=jnp.float64) if k_V_df is not None else jnp.zeros(5)
-        rho_poly = jnp.array(rho_V_df[name].values, dtype=jnp.float64) if rho_V_df is not None else jnp.zeros(5)
+        cp_poly = jnp.array(cp_V_df[name].values, dtype=jnp.float64)
+        k_poly = jnp.array(k_V_df[name].values, dtype=jnp.float64)
+        rho_poly = jnp.array(rho_V_df[name].values, dtype=jnp.float64)
 
         # Precompute initial liquid height and area for horizontal tank
         VL_0 = V * LF
@@ -297,20 +332,25 @@ class ParameterFittingJAX:
             v_z0 = BL_0 / (p['rho_V_sat'] * A_T)
             v_int = v_z0 * (rho_V / p['rho_L'])
 
-            # Velocity profile at intermediate nodes
+            # Head-aware vapour geometry at intermediate nodes (same as
+            # Tank._horizontal_section): cross-section A, dA/dz, wall perimeter P
             z_mid = h_grid[1:-1]
-            sqrt_int = jnp.sqrt(jnp.maximum(p['d_i'] * z_L - z_L**2, 0.0))
-            sqrt_mid = jnp.sqrt(jnp.maximum(p['d_i'] * z_mid - z_mid**2, 1e-7))
-            v_z = v_z0 * (sqrt_int / sqrt_mid)
+            R_i = p['d_i'] / 2.0
+            hemi = p['head_type']
+            c2_mid = jnp.maximum(2.0 * R_i * z_mid - z_mid**2, 1e-12)
+            c_mid = jnp.sqrt(c2_mid)
+            A_cs = 2.0 * p['L'] * c_mid + jnp.pi * c2_mid * hemi
+            dAcs_dz = 2.0 * p['L'] * (R_i - z_mid) / c_mid + 2.0 * jnp.pi * (R_i - z_mid) * hemi
+            P_wall = 2.0 * p['L'] * R_i / c_mid + jnp.where(hemi == 1, 2.0 * jnp.pi * R_i, 4.0 * c_mid)
+
+            # Velocity profile from mass conservation: v(z) A(z) = v(z_L) A_T
+            v_z = v_z0 * (A_T / A_cs)
 
             # Area variation and geometric convection
-            A_cs = 2.0 * p['L'] * sqrt_mid
-            dAcs_dz = p['L'] * (p['d_i'] - 2.0 * z_mid) / sqrt_mid
-            geom_term = alpha * (dAcs_dz / jnp.maximum(A_cs, 1e-12)) * (T_V[1:-1] - T_V[:-2]) / dz
+            geom_term = alpha * (dAcs_dz / A_cs) * (T_V[1:-1] - T_V[:-2]) / dz
 
-            dA_dz = -(4.0 * sqrt_mid + p['d_i'] * p['L'] / sqrt_mid)
-            dV_dz = -2.0 * p['L'] * sqrt_mid
-            S_wall = U * (p['T_air'] - T_V[1:-1]) * (1.0 - eta_w) * (dA_dz / dV_dz)
+            # Wall heating per unit vapour volume
+            S_wall = U * (p['T_air'] - T_V[1:-1]) * (1.0 - eta_w) * (P_wall / A_cs)
 
             dT_dz = (T_V[1:-1] - T_V[:-2]) / dz
             d2T_dz2 = (T_V[:-2] - 2.0 * T_V[1:-1] + T_V[2:]) / (dz**2)
